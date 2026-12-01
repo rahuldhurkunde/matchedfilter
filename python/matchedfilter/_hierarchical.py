@@ -240,6 +240,12 @@ class HierarchicalFilter(MatchedFilter):
     search_window : tuple of int, optional
         ``(start, stop)`` lags the gates are calibrated for, where a call searches less
         than the whole block. Default None: the whole block.
+    series_group : int, optional
+        Data blocks the CPU plan filters together, and holds buffers for (each about
+        24 * n bytes per block in the compiled plan). Default None: the execution policy's
+        or the cache-size default (up to 64). A small group bounds the memory of banks of
+        few templates, where these buffers outweigh the templates. The gate chain is still
+        priced at the default group, so it (and every peak) is that of the default plan.
 
     Raises
     ------
@@ -252,8 +258,12 @@ class HierarchicalFilter(MatchedFilter):
     _MAX_TIERS = {"cpu": 8, "gpu": 2}
 
     def __init__(self, n, ndata=1, ntemplates=1, snr=5.5, fd=1e-2, chain=None,
-                 device=None, *, valid=None, max_tiers=3, search_window=None):
+                 device=None, *, valid=None, max_tiers=3, search_window=None,
+                 series_group=None):
         self._init_common(n, ndata, ntemplates, device, valid)
+        self._series_group = None if series_group is None else int(series_group)
+        if self._series_group is not None and not 1 <= self._series_group <= 65535:
+            raise ValueError("series_group must be between 1 and 65535; got %r" % (series_group,))
         self.snr = float(snr)
         self.fd = float(fd)
         # Outside (0, 1) the gate model has no budget to solve for (and looped looking for one).
@@ -381,7 +391,8 @@ class HierarchicalFilter(MatchedFilter):
 
     def _new_cpu_plan(self, chain):
         self._execution_policy = self._series_policy('hierarchical_series', chain[-1], self.ntemplates)
-        grp = int(self._execution_policy.get('series_group', _gatechain.default_series_group(self.n)))
+        grp = int(self._series_group or self._execution_policy.get(
+            'series_group', _gatechain.default_series_group(self.n)))
         args = (self.n, self.ndata, self.ntemplates, list(chain), grp,
                 int(getattr(self, 'k', self.n) or self.n))
         # the compiled plan that holds the templates: the first one built, which every other
@@ -1131,6 +1142,8 @@ class HierarchicalFilter(MatchedFilter):
                   if price is not None else cm)
         else:
             policy = self._series_policy('hierarchical_series', 0, self.ntemplates) or {}
+            # Priced at the library's own group even where series_group bounds the plan's
+            # buffers: the chain choice, and so the gates, stay those of the default plan.
             cm = _calibration.calibrate_costs(self.n, self.ntemplates,
                                             group=policy.get('series_group', _gatechain.default_series_group(self.n)))
             price = self._direct_price()

@@ -1009,6 +1009,9 @@ class TimeDomainFilterBank:
     max_block_length : int, optional
         The largest block size the bank may choose by cost (default 8192). The caller
         pads its series and guards its windows by the longest block.
+    series_group : int, optional
+        Data blocks each hierarchical CPU plan filters together and holds buffers for
+        (:class:`HierarchicalFilter` ``series_group``). Default None: the plan's own choice.
     """
 
     def __init__(
@@ -1032,7 +1035,11 @@ class TimeDomainFilterBank:
         pack_templates: bool = False,
         binsize: Optional[int] = None,
         max_block_length: int = 8192,
+        series_group: Optional[int] = None,
     ):
+        self.series_group = None if series_group is None else int(series_group)
+        if self.series_group is not None and self.series_group < 1:
+            raise ValueError("series_group must be at least 1; got %r" % (series_group,))
         self.tap_sample_rate = float(tap_sample_rate)
         self.data_sample_rate = float(data_sample_rate)
         self.threshold = float(threshold)
@@ -1295,6 +1302,7 @@ class TimeDomainFilterBank:
                     # rates (dismissal is set by the signal draws), it over-counts lags by <= ~3%,
                     # and groups of similar filter length then share one chain choice.
                     search_window=self._priced_window(c_bad, chosen_N),
+                    series_group=self.series_group,
                 )
                 # the bank's joint trial governs the plan (_use_arm, _lock_arm)
                 plan._governed, plan._arm = True, getattr(self, '_bank_arm', _trial.DEFAULT)

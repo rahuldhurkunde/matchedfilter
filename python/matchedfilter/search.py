@@ -406,6 +406,36 @@ class _InnerBatch:
         self._chan = {}                          # channel -> slots, series and regions
         self.in_flight = False                   # rows written on the device, not yet waited for
         self._alloc = self.bank.empty_shared if device is not None else None
+        # Depth in its tree when the batch writes into the process's shared row pool
+        # (HierarchicalSearch max_inner_rows), or None for slots of its own.
+        self.pool_depth = None
+
+    def _slot_rows(self, channel, k):
+        """channel's slots (at least k rows) and their supports: the shared pool's rows for
+        this depth when pooled, otherwise the batch's own."""
+        state = self._chan[channel]
+        if self.pool_depth is not None and self._alloc is None:
+            key = (self.length, channel, self.pool_depth)
+            pool = _INNER_ROW_POOL.get(key)
+            if pool is None or pool["slots"].shape[0] < k:
+                pool = _INNER_ROW_POOL[key] = {
+                    "slots": _aligned_zeros((k, self.length), dtype=np.complex64),
+                    "support": [[] for _ in range(k)]}
+            state["slots"], state["support"] = pool["slots"], pool["support"]
+        elif state["slots"] is None or state["slots"].shape[0] < k:
+            if self._alloc is None:
+                state["slots"] = _aligned_zeros((k, self.length), dtype=np.complex64)
+            else:
+                state["slots"] = self._alloc((k, self.length))
+                state["slots"][:] = 0
+            state["support"] = [[] for _ in range(k)]      # where each slot may be nonzero
+        return state["slots"], state["support"]
+
+    def release(self, channel):
+        """Drop channel's copy of its input series (prepare makes it again)."""
+        state = self._chan.get(channel)
+        if state is not None:
+            state["series"] = None
 
     def prepare(self, channel, series, regions):
         """channel's series and the merged (start, stop) spans its rows must hold this chunk."""
@@ -427,20 +457,13 @@ class _InnerBatch:
         """Rows (ascending) into channel's first len(rows) slots. Returns row -> slot."""
         state = self._chan[channel]
         k = len(rows)
-        if state["slots"] is None or state["slots"].shape[0] < k:
-            if self._alloc is None:
-                state["slots"] = _aligned_zeros((k, self.length), dtype=np.complex64)
-            else:
-                state["slots"] = self._alloc((k, self.length))
-                state["slots"][:] = 0
-            state["support"] = [[] for _ in range(k)]      # where each slot may be nonzero
-        support = state["support"]
+        slots, support = self._slot_rows(channel, k)
         # On a device the rows are left in flight: the leaves' forwards are ordered after them
         # on the GPU, and a host reader settles them first (HierarchicalSearch._settle).
         on_device = self._alloc is not None
         sel = None if k == self.n_rows else rows
         self.bank.correlate_series(state["series"], windows=state["regions"], templates=sel,
-                                   out=state["slots"][:k], wait=not on_device,
+                                   out=slots[:k], wait=not on_device,
                                    out_support=_merge([w for j in range(k) for w in support[j]]))
         self.in_flight = self.in_flight or on_device
         for j in range(k):
@@ -452,10 +475,7 @@ class _InnerBatch:
         for coupled CPU middle-to-leaf execution."""
         state = self._chan[channel]
         k = len(rows)
-        if state["slots"] is None or state["slots"].shape[0] < k:
-            state["slots"] = _aligned_zeros((k, self.length), dtype=np.complex64)
-            state["support"] = [[] for _ in range(k)]
-        support = state["support"]
+        slots, support = self._slot_rows(channel, k)
         regions = state["regions"]
         sel = None if k == self.n_rows else rows
         out_support = _merge([w for j in range(k) for w in support[j]])
@@ -467,7 +487,7 @@ class _InnerBatch:
         job = (self.bank, state["series"], dict(
             windows=regions,
             templates=sel,
-            out=state["slots"][:k],
+            out=slots[:k],
             out_support=out_support,
         ))
         return {r: j for j, r in enumerate(rows)}, (job, commit)
@@ -502,6 +522,12 @@ class _Step(NamedTuple):
 #: Root transform plans by series length (HierarchicalSearch._root_plan).
 _ROOT_PLANS: Dict[int, object] = {}
 
+#: Inner rows shared by every search in the process that bounds its rows (max_inner_rows),
+#: by (series length, channel, depth): {"slots": rows, "support": spans each row may be
+#: nonzero over}. Such searches run one at a time, and a row is read only during the walk
+#: of the group that wrote it, so a search's trees, and the searches, take turns in them.
+_INNER_ROW_POOL: Dict[tuple, dict] = {}
+
 
 class HierarchicalSearch:
     """Run a forest of filter hierarchies over input blocks, delivering peaks through hooks.
@@ -519,26 +545,33 @@ class HierarchicalSearch:
     leaf_options : dict, optional
         Keyword arguments for each leaf's :class:`TimeDomainFilterBank` (engine,
         false_dismissal, binsize, coarse_band_hz, first_stage_snr, device, fft_lengths,
-        tap_sample_rate, data_sample_rate), not ``threshold``.
+        tap_sample_rate, data_sample_rate, series_group), not ``threshold``.
     context : int, optional
         Samples beyond a leaf's windows over which hooks may read or refilter its parent's
         series (default 0).
     min_pad : int, optional
         The fewest guard samples any leaf's parent series holds past its windows, for
         example for chi-squared blocks (default 0).
+    max_inner_rows : int, optional
+        Bound the inner series a chunk holds at once (CPU searches). By default every inner
+        node's series of a chunk coexist until its leaves are searched together. With a
+        bound, each inner batch produces at most this many rows at a time, its leaves are
+        searched, and the rows are reused for the next group; the rows come from a pool
+        shared by every bounded search in the process (they must run one at a time). The
+        peaks are the same; hooks see each leaf's parent and ancestors as before.
 
     Raises
     ------
     ValueError
         For a threshold that is negative or not finite, an envelope floor below the
-        minimum, a ``threshold`` in ``leaf_options``, or a negative ``context`` or
-        ``min_pad``.
+        minimum, a ``threshold`` in ``leaf_options``, a negative ``context`` or
+        ``min_pad``, or a ``max_inner_rows`` below 1.
     """
 
     _MIN_ENVELOPE_FLOOR = 1e-3
 
     def __init__(self, roots, threshold, envelope_floor=1.0, leaf_options=None, context=0,
-                 min_pad=0):
+                 min_pad=0, max_inner_rows=None):
         self.roots = list(roots)
         self.threshold = float(threshold)
         if not (np.isfinite(self.threshold) and self.threshold >= 0.0):
@@ -557,6 +590,9 @@ class HierarchicalSearch:
         self.min_pad = int(min_pad)
         if self.min_pad < 0:
             raise ValueError("min_pad must be non-negative")
+        self.max_inner_rows = None if max_inner_rows is None else int(max_inner_rows)
+        if self.max_inner_rows is not None and self.max_inner_rows < 1:
+            raise ValueError("max_inner_rows must be at least 1")
         self.timings = dict(root=0.0, inner=0.0, leaf=0.0, hooks=0.0, setup=0.0)
         # a GPU plan holds one calibration: there each profile has a leaf bank of its own
         self._bank_per_profile = _parse_device(self.leaf_options.get("device")).kind == "gpu"
@@ -821,7 +857,7 @@ class HierarchicalSearch:
                 if on_chunk is not None:
                     on_chunk(ChunkContext(k, active, tags))
 
-    def _walk(self, node, step):
+    def _walk(self, node, step, depth=0):
         """Queue node's leaves for the chunk's leaf search, then produce its live inner
         children (every channel) and walk each. Every node has its own row slots, so all the
         chunk's series coexist until the next chunk: the leaves are searched together once the
@@ -835,6 +871,9 @@ class HierarchicalSearch:
         batch = self._inner[id(node)]
         wanted = [pos for pos, ch in enumerate(batch.children) if id(ch) in step.live]
         if not wanted:
+            return
+        if self.max_inner_rows is not None and batch._alloc is None:
+            self._walk_bounded(node, batch, wanted, L, step, depth)
             return
         t0 = time.perf_counter()
         rows = sorted({batch.row_of[pos][0] for pos in wanted})
@@ -862,7 +901,59 @@ class HierarchicalSearch:
                 step.support[c][id(child)] = regions_by_chan[c]
         self.timings["inner"] += time.perf_counter() - t0
         for pos in members:
-            self._walk(batch.children[pos], step)
+            self._walk(batch.children[pos], step, depth + 1)
+
+    def _walk_bounded(self, node, batch, wanted, L, step, depth):
+        """_walk's production of node's live inner children, at most max_inner_rows rows at a
+        time into the shared pool's rows for this depth: each group's children are walked and
+        the leaves queued so far searched (_flush) before the next group reuses the rows."""
+        held = step.held
+        batch.pool_depth = depth
+        couple_cpu = all(not self._kids[id(batch.children[pos])][0] for pos in wanted)
+        by_row = {}
+        for pos in wanted:
+            by_row.setdefault(batch.row_of[pos][0], []).append(pos)
+        rows_all = sorted(by_row)
+        B = self.max_inner_rows
+        for g0 in range(0, len(rows_all), B):
+            t0 = time.perf_counter()
+            rows = rows_all[g0:g0 + B]
+            members = [pos for r in rows for pos in sorted(by_row[r], key=lambda p: batch.row_of[p])]
+            slot_of, regions_by_chan = {}, {}
+            for c in step.active:
+                spans = []
+                for pos in members:
+                    self._span(batch.children[pos], c, step.need, step.pads, spans)
+                regions = _clip(_merge(spans), 0, L)
+                regions_by_chan[c] = regions
+                batch.prepare(c, held[c][id(node)], regions)
+                if couple_cpu:
+                    slot_of[c], job = batch.prepare_job(c, rows)
+                    step.corr_jobs.append(job)
+                else:
+                    slot_of[c] = batch.compute(c, rows)
+            for pos in members:
+                child = batch.children[pos]
+                for c in step.active:
+                    held[c][id(child)] = batch.view(c, slot_of[c][batch.row_of[pos][0]], pos)
+                    step.support[c][id(child)] = regions_by_chan[c]
+            self.timings["inner"] += time.perf_counter() - t0
+            for pos in members:
+                self._walk(batch.children[pos], step, depth + 1)
+            self._flush(step)
+            for c in step.active:
+                batch.release(c)
+                for pos in members:
+                    held[c].pop(id(batch.children[pos]), None)
+
+    def _flush(self, step):
+        """Search the leaves queued so far (and run the coupled inner jobs) in a bounded walk."""
+        if not step.pending and not step.corr_jobs:
+            return
+        submitted = self._submit_leaves(step)
+        self._finish_leaves(step, submitted)
+        del step.pending[:]
+        del step.corr_jobs[:]
 
     def _roots(self, root, inputs, k, active):
         """Root's output for chunk k in every active channel: (held, support)."""

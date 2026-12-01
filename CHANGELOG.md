@@ -2,6 +2,31 @@
 
 Alpha releases may change the API. Pin a version for reproducible work.
 
+## Unreleased
+
+### Added
+
+- `HierarchicalSearch(max_inner_rows=...)` bounds the inner series a CPU search holds at
+  once. By default every inner node's series of a chunk coexist until its leaves are
+  searched, so a search holds one row per inner filter, for each of its trees. With a
+  bound, each inner batch produces at most that many rows at a time, its leaves are
+  searched, and the rows are reused; the rows come from one pool shared by the bounded
+  searches of a process, which run one at a time. The peaks, and the series hooks read,
+  are the same. Each inner batch also drops its copy of its input series once used. In a
+  PyCBC live worker holding all 21,911 mid-level filters of a high-mass ET bank (164,680
+  templates, 64 s segments), the inner series in memory went from 8.7 GB to 0.2 GB with
+  `max_inner_rows=256`, and the worker from 41.8 GB to 33.6 GB, with a slightly shorter
+  stride; a 16-worker live job on ET mock data gave the same triggers.
+- A `series_group` option for `TimeDomainFilterBank` and `HierarchicalFilter`: the data
+  blocks a CPU hierarchical plan filters together, and holds buffers for. The default (the
+  execution policy's, or 32 to 64 from the cache size) suits banks of many templates; in
+  banks of a few, as the leaf groups of a hierarchical search are, these buffers outweigh
+  the templates. The gate chain is still priced at the default group, so the chain, the
+  thresholds and the peaks are those of the default plan. With `series_group=8` the leaf
+  banks of a 78,540-template ET search (4,202 groups of about 19 templates) held 6.1 GB
+  instead of 9.5 GB in one PyCBC live worker, for 5-8% more time per stride (one Zen 5
+  core).
+
 ## 0.1.0a10
 
 Changes since 0.1.0a9, by what a user of the library sees. The development record behind

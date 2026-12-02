@@ -415,7 +415,8 @@ class HierarchicalFilter(MatchedFilter):
             self._q15 = False
         taps = getattr(self, "_taps", None)
         if taps is not None:
-            plan.set_taps(taps[0], taps[0].shape[1], taps[1], bool(taps[2]))
+            arr = np.ascontiguousarray(taps[0])
+            plan.set_taps(arr, arr.shape[1], taps[1], bool(taps[2]))
         return plan
 
     # ---- joint-trial arms (_trial) ----------------------------------------------
@@ -1558,6 +1559,9 @@ class HierarchicalFilter(MatchedFilter):
         counts : array_like of int, optional
             Valid taps per row. Default None: all m.
         """
+        # A caller's lazy view of rows of a larger tap array (time_domain._GroupTaps) is kept
+        # as it is, and read when a plan needs the taps, rather than holding a copy per plan.
+        lazy = taps if hasattr(taps, "raw") and hasattr(taps, "__array__") else None
         arr = np.asarray(taps)
         cplx = np.iscomplexobj(arr)
         taps = np.ascontiguousarray(arr, dtype=np.complex64 if cplx else np.float32)
@@ -1567,7 +1571,8 @@ class HierarchicalFilter(MatchedFilter):
                   else np.ascontiguousarray(counts, dtype=np.int64))
         if counts.shape != (self.ntemplates,) or counts.min() < 1 or counts.max() > min(taps.shape[1], self.n):
             raise ValueError("counts must be (ntemplates,) in [1, min(m, n)]")
-        self._taps = (taps, counts, cplx)
+        keep = lazy if lazy is not None and np.dtype(lazy.dtype) == taps.dtype else taps
+        self._taps = (keep, counts, cplx)
         self._recalibrate_other_profiles()
         self._gtaps_info = None
         self.__dict__.pop("_call_plans", None)
@@ -1734,6 +1739,7 @@ class HierarchicalFilter(MatchedFilter):
         info = self.__dict__.get("_gtaps_info")
         if info is None or info[0] is not self._gpu:
             arr_taps, counts, cplx = taps
+            arr_taps = np.asarray(arr_taps)
             tap_stride = (int(counts.max()) + 3) & ~3
             row_words = 4 + (2 * tap_stride if cplx else tap_stride)
             packed = np.zeros((self.ntemplates, row_words), dtype=np.uint32)

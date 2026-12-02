@@ -729,6 +729,49 @@ class _TemplateGroup:
         return self._corr_plan
 
 
+class _GroupTaps:
+    """A template group's taps as rows of the bank's tap array, sliced when read.
+
+    The bank keeps the array it was given (the caller's own where it is already contiguous
+    in the tap dtype) and each group keeps its rows of it, rather than a copy of its taps
+    per group: the taps are read again only to remake a plan's spectra or for a
+    single-template call. Indexing reads the rows asked for: ``taps[rows]`` and
+    ``taps[i, :c]`` as on the array, and ``np.asarray(taps)`` the whole group."""
+
+    __slots__ = ("raw", "rows", "width")
+
+    def __init__(self, raw, rows, width):
+        self.raw = raw
+        self.rows = np.asarray(rows, dtype=np.int64)
+        self.width = int(width)
+
+    @property
+    def shape(self):
+        return (len(self.rows), self.width)
+
+    @property
+    def dtype(self):
+        return self.raw.dtype
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __array__(self, dtype=None, copy=None):
+        out = np.ascontiguousarray(self.raw[self.rows, :self.width])
+        return out if dtype is None else out.astype(dtype, copy=False)
+
+    def __getitem__(self, key):
+        rest = ()
+        if isinstance(key, tuple):
+            key, rest = key[0], key[1:]
+        idx = self.rows[key]
+        if np.ndim(idx) == 0:
+            row = self.raw[int(idx), :self.width]
+            return row[rest] if rest else row
+        block = self.raw[idx, :self.width]
+        return block[(slice(None),) + rest] if rest else block
+
+
 def _group_spectra(taps, counts, n, rate_ratio, analytic, rows=None, pack=False):
     """Spectra of a group's taps on n-sample blocks (T or len(rows), n), not conjugated; with
     pack, Hermitian-packed to n/2 bins with the Nyquist bin in DC's imaginary part (real taps)."""
@@ -1178,8 +1221,9 @@ class TimeDomainFilterBank:
                     g.load_templates(g.plan)
                     g.templates_loaded = True
         if not self._choose_n:
+            # The groups read their taps from _raw_taps (_GroupTaps), so it stays; it is the
+            # caller's own array where that was contiguous in the tap dtype.
             self._taps_list = None
-            self._raw_taps = None
 
     def _corr_bank_layout(self, candidate_ns: Sequence[int]):
         """Partition correlation templates by calibrated transform cost without L2 coarse-band caps.
@@ -1261,7 +1305,7 @@ class TimeDomainFilterBank:
 
             donor = getattr(self, '_tap_donor', None)
             if self._raw_taps is not None and self._raw_taps.shape[1] >= orig_taps_max:
-                group_taps = np.ascontiguousarray(self._raw_taps[tmpl_indices, :orig_taps_max])
+                group_taps = _GroupTaps(self._raw_taps, tmpl_indices, orig_taps_max)
             else:
                 group_taps = np.zeros((T, orig_taps_max), dtype=self._raw_taps.dtype
                                       if self._raw_taps is not None else
@@ -1592,7 +1636,6 @@ class TimeDomainFilterBank:
             self._groups
             self._n_chosen = True
             self._taps_list = None
-            self._raw_taps = None
 
         hier_ns = sorted({g.n for g in self._groups if g.is_hier})
         accepted = ("pass a dict {n: profile} with one length-n profile per block size, "

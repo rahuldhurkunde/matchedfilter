@@ -1655,6 +1655,15 @@ static PyObject *M_l2_bytes(PyObject *self,PyObject *args){
   (void)self; (void)args;
   return PyLong_FromSize_t(ap_l2_bytes());
 }
+static PyObject *M_set_plan_sharing(PyObject *self,PyObject *args){
+  (void)self; int on; if(!PyArg_ParseTuple(args,"p",&on)) return NULL;
+  ap_set_plan_sharing(on);
+  Py_RETURN_NONE;
+}
+static PyObject *M_plan_sharing(PyObject *self,PyObject *noargs){
+  (void)self; (void)noargs;
+  return Py_BuildValue("(Oi)", ap_plan_sharing() ? Py_True : Py_False, ap_shared_plan_count());
+}
 static PyObject *M_backend(PyObject *self,PyObject *args){
   (void)self;(void)args;
   return PyUnicode_FromString(ap_isa());
@@ -2973,6 +2982,8 @@ static PyObject *M_td_followup_batch(PyObject *self, PyObject *args){
 
 static PyMethodDef methods[]={
   {"backend",M_backend,METH_NOARGS,"backend() -> name of the selected kernel"},
+  {"set_plan_sharing",M_set_plan_sharing,METH_VARARGS,"set_plan_sharing(on): share transform plans between hierarchical plans (one thread at a time)"},
+  {"plan_sharing",M_plan_sharing,METH_NOARGS,"plan_sharing() -> (on, shared plans held)"},
   {"chain_candidates",M_chain_candidates,METH_VARARGS,"chain_candidates(S, Nc, low, lowv, last_order, last_val, splits, K, Nn, prune, useless, dsets) -> [(earlier thresholds, earlier reach, lasts)]: gatechain._chain_candidates's search"},
   {"simulate",M_simulate,METH_VARARGS,"simulate(scale, seed, row0, nrows, kmax, bands, bscale, fscale, tab, t, fi, spos, sval, soff, npos, nval, noff, keep_at=0) -> (signal counts, noise counts, rows done): the gate model's simulation, per statistic the running maximum's records of the noise alone and outward from a signal, to the first row whose records do not fit"},
   {"tier0_pair_scores",M_tier0_pair_scores,METH_VARARGS,"tier0_pair_scores(Ur, Ui, Sr, Si, v_c, out_rho2, out_s): single-core shifted pair coherence over a chunk"},

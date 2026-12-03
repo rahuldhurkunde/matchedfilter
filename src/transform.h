@@ -48,6 +48,12 @@ int      ap_plan_split(const ap_plan *p, int *n1, int *n2);
 
 /* Full transform, AP_FORWARD or AP_BACKWARD.  Neither direction scales by 1/N. */
 void ap_fft(ap_plan *p, const float *in, float *out, int sign);
+/* Shared transform plans: see dispatch.c. Off by default; for one thread at a time. */
+void ap_set_plan_sharing(int on);
+int ap_plan_sharing(void);
+void ap_plan_share_begin(void);
+void ap_plan_share_end(void);
+int ap_shared_plan_count(void);
 void ap_fft_forward_scaled(ap_plan *p, const float *in, size_t have_floats, size_t stride,
                            float scale, float *out);
 void ap_fft_forward_scaled_gm(ap_plan *p, const float *in, size_t have_floats, size_t stride,

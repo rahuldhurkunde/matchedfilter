@@ -221,3 +221,41 @@ def test_full_slots_is_checked():
     with pytest.raises(ValueError, match="full_slots"):
         TimeDomainFilterBank(_complex_taps(np.random.default_rng(28), (51,)), (51,),
                              engine="hier", full_slots=0)
+
+
+def test_shared_transform_plans_find_the_same_peaks():
+    """Gated leaf banks built while transform plans are shared find exactly the peaks of
+    banks with plans of their own, and do share plans."""
+    import matchedfilter as mf
+    from test_complex_taps import _quadrature_bank
+    rng = np.random.default_rng(29)
+    counts = list(rng.integers(150, 401, 10))
+    taps, w, df = _quadrature_bank(rng, counts)
+    L = 1 << 17
+    x = np.fft.irfft(np.fft.rfft(rng.standard_normal(L)) *
+                     np.sqrt(np.interp(np.fft.rfftfreq(L, 1 / 2048.0), np.arange(w.size) * df, w)
+                             + 1e-12)).astype(np.float32)
+    zc = TimeDomainFilterBank(taps, tap_counts=counts, engine="corr").correlate_series(x)
+    scale = 1.0 / np.sqrt(np.mean(np.abs(zc[:, 4096:-4096]) ** 2, axis=1) / 2)
+    taps = taps * scale[:, None].astype(np.float32)
+    for j, i in enumerate(range(0, len(counts), 2)):
+        c = counts[i]
+        pos = 12000 + j * (L - 24000) // 6
+        x[pos:pos + c] += (9.0 / scale[i]) * np.real(taps[i, :c][::-1]) / np.linalg.norm(taps[i, :c]) * 3
+
+    def run(sub):
+        bank = TimeDomainFilterBank(taps[sub], tap_counts=[counts[i] for i in sub], engine="hier",
+                                    threshold=5.5, binsize=2048)
+        bank.set_reference(w, delta_f=df)
+        return bank, bank.filter_series(x)
+    halves = (list(range(0, 10, 2)), list(range(1, 10, 2)))
+    run(halves[0])
+    want = [run(h)[1] for h in halves]
+    mf.set_plan_sharing(True)
+    try:
+        held = [run(h) for h in halves]           # both banks alive, sharing plans
+        assert mf.plan_sharing()[1] > 0
+        for (bank, got), w_ in zip(held, want):
+            _assert_same_peaks(got, w_, rtol=1e-6)
+    finally:
+        mf.set_plan_sharing(False)

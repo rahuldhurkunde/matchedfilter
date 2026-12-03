@@ -14,8 +14,28 @@
 #include "transform.h"
 #include "backend.h"
 #include "q15.h"
+#include <pthread.h>
 
-struct ap_plan { const ap_backend *be; void *h; size_t n; };
+struct ap_plan { const ap_backend *be; void *h; size_t n; int cached; };
+
+/* Shared transform plans (ap_set_plan_sharing). A plan holds read-only twiddles and work
+   buffers that each call writes and reads within itself, so plans of one back end and length
+   can serve every user that never runs two transforms at once: one thread of a process.
+   Inside an ap_plan_share_begin/end scope, and for a plan made like a shared one, creation
+   returns the shared plan of that (back end, length, kind) with a reference counted;
+   ap_destroy releases it. Off by default. */
+static int share_on = 0;
+static int share_depth = 0;
+typedef struct { const ap_backend *be; size_t n; int pair; ap_plan *p; int refs; } shared_plan;
+static shared_plan *shared_tab = NULL;
+static int n_shared = 0, cap_shared = 0;
+static pthread_mutex_t share_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void ap_set_plan_sharing(int on){ share_on = on ? 1 : 0; }
+int ap_plan_sharing(void){ return share_on; }
+void ap_plan_share_begin(void){ share_depth++; }
+void ap_plan_share_end(void){ if(share_depth > 0) share_depth--; }
+int ap_shared_plan_count(void){ return n_shared; }
 
 #define pick() ap_backend_active()
 
@@ -36,12 +56,9 @@ static ap_plan *create_on(const ap_backend *b,size_t N){
   if(!h) return NULL;
   ap_plan *p=malloc(sizeof(*p));
   if(!p){ b->destroy(h); return NULL; }
-  p->be=b; p->h=h; p->n=N;
+  p->be=b; p->h=h; p->n=N; p->cached=0;
   return p;
 }
-
-ap_plan *ap_create(size_t N){ return create_on(pick(),N); }
-ap_plan *ap_create_like(const ap_plan *like,size_t N){ return create_on(be_of(like),N); }
 
 
 static ap_plan *create_pairbatch_on(const ap_backend *b,size_t N){
@@ -50,17 +67,66 @@ static ap_plan *create_pairbatch_on(const ap_backend *b,size_t N){
   if(!h) return NULL;
   ap_plan *p=malloc(sizeof(*p));
   if(!p){ b->destroy(h); return NULL; }
-  p->be=b; p->h=h; p->n=N;
+  p->be=b; p->h=h; p->n=N; p->cached=0;
   return p;
 }
 
-ap_plan *ap_create_pairbatch(size_t N){ return create_pairbatch_on(pick(),N); }
+static int sharing_now(const ap_plan *like){
+  return share_on && (share_depth > 0 || (like && like->cached));
+}
+
+static ap_plan *shared_get(const ap_backend *b,size_t N,int pair){
+  pthread_mutex_lock(&share_mu);
+  for(int i = 0; i < n_shared; i++){
+    if(shared_tab[i].be == b && shared_tab[i].n == N && shared_tab[i].pair == pair){
+      shared_tab[i].refs++;
+      ap_plan *p = shared_tab[i].p;
+      pthread_mutex_unlock(&share_mu);
+      return p;
+    }
+  }
+  pthread_mutex_unlock(&share_mu);
+  ap_plan *p = pair ? create_pairbatch_on(b,N) : create_on(b,N);
+  if(!p) return NULL;
+  pthread_mutex_lock(&share_mu);
+  if(n_shared == cap_shared){
+    int nc = cap_shared ? 2 * cap_shared : 16;
+    shared_plan *t = realloc(shared_tab,(size_t)nc * sizeof(*t));
+    if(!t){ pthread_mutex_unlock(&share_mu); return p; }      /* an unshared plan still works */
+    shared_tab = t; cap_shared = nc;
+  }
+  shared_tab[n_shared++] = (shared_plan){b, N, pair, p, 1};
+  p->cached = 1;
+  pthread_mutex_unlock(&share_mu);
+  return p;
+}
+
+ap_plan *ap_create(size_t N){
+  return sharing_now(NULL) ? shared_get(pick(),N,0) : create_on(pick(),N);
+}
+ap_plan *ap_create_like(const ap_plan *like,size_t N){
+  return sharing_now(like) ? shared_get(be_of(like),N,0) : create_on(be_of(like),N);
+}
+ap_plan *ap_create_pairbatch(size_t N){
+  return sharing_now(NULL) ? shared_get(pick(),N,1) : create_pairbatch_on(pick(),N);
+}
 ap_plan *ap_create_pairbatch_like(const ap_plan *like,size_t N){
-  return create_pairbatch_on(be_of(like),N);
+  return sharing_now(like) ? shared_get(be_of(like),N,1) : create_pairbatch_on(be_of(like),N);
 }
 
 void ap_destroy(ap_plan *p){
   if(!p) return;
+  if(p->cached){
+    pthread_mutex_lock(&share_mu);
+    for(int i = 0; i < n_shared; i++){
+      if(shared_tab[i].p == p){
+        if(--shared_tab[i].refs > 0){ pthread_mutex_unlock(&share_mu); return; }
+        shared_tab[i] = shared_tab[--n_shared];
+        break;
+      }
+    }
+    pthread_mutex_unlock(&share_mu);
+  }
   p->be->destroy(p->h);
   free(p);
 }

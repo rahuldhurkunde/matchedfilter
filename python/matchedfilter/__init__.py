@@ -146,6 +146,23 @@ def set_target(name):
     _core.set_target(name)
 
 
+def set_plan_sharing(on=True):
+    """Share transform plans between the hierarchical CPU plans built from now on.
+
+    A transform plan holds twiddles and work buffers that every call uses only within
+    itself, so hierarchical plans (leaf banks) of one block length can use one plan per
+    length instead of several each: about 0.2 MB less per leaf bank at n = 1024. Use it
+    only where one thread at a time runs the library's filters. Correlation banks and
+    plans built otherwise are not affected. Off by default.
+    """
+    _core.set_plan_sharing(bool(on))
+
+
+def plan_sharing():
+    """(on, number of shared transform plans held)."""
+    return _core.plan_sharing()
+
+
 def devices():
     """Every device this build can dispatch to.  See :mod:`matchedfilter.device`."""
     from .device import devices as _devices

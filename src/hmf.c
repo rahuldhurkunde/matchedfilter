@@ -252,7 +252,10 @@ static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_
 
 ap_hmf_plan *ap_hmf_create_chain(size_t n,size_t k,int ndata,int ntmpl,
                                  const size_t *bands,int ntiers,int series_group){
-  return hmf_create(n,k,ndata,ntmpl,bands,ntiers,series_group,NULL);
+  ap_plan_share_begin();
+  ap_hmf_plan *p=hmf_create(n,k,ndata,ntmpl,bands,ntiers,series_group,NULL);
+  ap_plan_share_end();
+  return p;
 }
 
 /* A plan of the same templates as `owner` (same n, k, template count and data rows) with a
@@ -263,7 +266,10 @@ ap_hmf_plan *ap_hmf_create_chain(size_t n,size_t k,int ndata,int ntmpl,
 ap_hmf_plan *ap_hmf_create_chain_shared(ap_hmf_plan *owner,size_t n,size_t k,int ndata,int ntmpl,
                                         const size_t *bands,int ntiers,int series_group){
   if(!owner || owner->shared_from) return NULL;
-  return hmf_create(n,k,ndata,ntmpl,bands,ntiers,series_group,owner);
+  ap_plan_share_begin();
+  ap_hmf_plan *p=hmf_create(n,k,ndata,ntmpl,bands,ntiers,series_group,owner);
+  ap_plan_share_end();
+  return p;
 }
 
 static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_t *bands,
@@ -490,7 +496,9 @@ int ap_hmf_set_full_slots(ap_hmf_plan *p,int nslots){
   if(!p || nslots<1) return -1;
   if(p->is_dif || p->shared_from || !p->taps || !p->tap_len) return -1;
   if(nslots>p->nt) nslots=p->nt;
+  ap_plan_share_begin();
   ap_mf_plan *f=ap_mf_create(p->n,p->nd,nslots);
+  ap_plan_share_end();
   int *st=malloc((size_t)nslots*sizeof(int)), *ts=malloc((size_t)p->nt*sizeof(int));
   unsigned *ss=calloc((size_t)nslots,sizeof(unsigned));
   float *g=ap_alloc64(2*p->n*sizeof(float)), *sp=ap_alloc64(2*p->n*sizeof(float));
@@ -1216,8 +1224,10 @@ static int hmf_cluster_plans(ap_hmf_plan *p,size_t m,int nc,const float *specs,
   const size_t pblim=pbmax>=0 ? (size_t)pbmax : (lw>=16 ? 1024u : 512u);
   const size_t min_ntmpl=(lw>0) ? (size_t)lw : 16u;
   ap_mf_plan *cmf=NULL;
+  ap_plan_share_begin();
   if((size_t)nc>=min_ntmpl && m<=pblim) cmf=ap_mf_create_pairbatch(m,p->nd,nc);
   if(!cmf) cmf=ap_mf_create(m,p->nd,nc);
+  ap_plan_share_end();
   void *cg16=ap_gate16_available() ? ap_gate16_create(m,p->nd,nc) : NULL;
   int ok = cmf && (!ap_gate16_available() || cg16);
   for(int c=0;ok && c<nc;c++){

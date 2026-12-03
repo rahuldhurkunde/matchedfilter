@@ -1948,6 +1948,38 @@ int ap_mf_run_pairs_pooled(ap_mf_plan *p, int d0,
   return total;
 }
 
+/* ap_mf_run_pairs_pooled with each pair's template read from row trow[i] of the plan, its
+   output still placed at dsel[i] * nt + tsel[i], and the bins counted from data row dref's
+   phase. Not for the pair-batched layout, whose rows are interleaved. */
+int ap_mf_run_pairs_rows(ap_mf_plan *p, int d0, int dref,
+                         const int *dsel, const int *tsel, const int *trow, int npairs,
+                         size_t binsize, float threshold,
+                         ap_peak *peaks, int *counts, size_t start, size_t end, int nt){
+  if(!p || npairs < 1 || !binsize) return 0;
+  if(d0 < 0 || d0 >= p->nd || dref < 0 || dref >= p->nd || nt < 1) return -1;
+  if(p->pb) return -1;
+  for(int j = 0; j < npairs; j++){
+    if(dsel[j] < 0 || d0 + dsel[j] >= p->nd) return -1;
+    if(tsel[j] < 0 || tsel[j] >= nt) return -1;
+    if(trow[j] < 0 || trow[j] >= p->nt) return -1;
+  }
+  if(end > p->n) end = p->n;
+  if(start >= end) return 0;
+  const size_t nb = ap_bin_count(binsize, start, end, row_phase(p, dref));
+  int total = 0;
+  for(int i = 0; i < npairs; i++){
+    const int d = dsel[i];
+    const size_t row = (size_t)d * nt + tsel[i];
+    int r = ap_mf_run(p, d0 + d, 1, trow[i], 1, binsize, threshold,
+                      peaks + row * nb, counts ? counts + row : NULL, start, end);
+    if(r < 0) return -1;
+    total += r;
+  }
+  return total;
+}
+
+int ap_mf_is_pairbatch(const ap_mf_plan *p){ return p && p->pb ? 1 : 0; }
+
 int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
                            const int *dsel, const int *tsel, int npairs,
                            int t0, size_t binsize, float threshold,

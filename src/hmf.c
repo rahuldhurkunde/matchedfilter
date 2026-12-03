@@ -94,6 +94,18 @@ struct ap_hmf_plan {
   struct ap_hmf_plan *shared_from;
   const struct ap_hmf_plan *full_user;
   int taps_shared;
+  /* On-demand full-band templates (ap_hmf_set_full_slots): the full plan holds fslots template
+     rows rather than one per template, and a survivor's spectrum is made from its taps into a
+     row when the refine needs it (the taps transform as ap_core's taps_to_spectra does). */
+  int fslots;
+  int *slot_t;                    /* [fslots] template in each row, or -1 */
+  int *t_slot;                    /* [nt] row holding each template, or -1 */
+  unsigned *slot_stamp;           /* [fslots] the refine chunk a row was last used in */
+  unsigned fstamp;
+  int fnext;                      /* next row to reuse, round robin */
+  int *frow;                      /* [frow_cap] each refined pair's row */
+  int frow_cap;
+  float *fgen, *fspec;            /* [2n] zero-padded taps; their transform */
   /* Q15 screen as the first tier's gate (ap_hmf_set_q15) */
   int q15;
   unsigned char *qpass;           /* [nd*nt] */
@@ -278,6 +290,9 @@ static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_
   if(owner && (owner->n!=p->n || owner->k!=p->k || owner->nt!=ntmpl || owner->nd!=p->nd)){
     ap_hmf_destroy(p); return NULL;
   }
+  if(owner && owner->fslots){               /* its full plan holds rows, not every template */
+    ap_hmf_destroy(p); return NULL;
+  }
   p->shared_from=owner;
   if(p->is_dif){
     p->full=owner ? owner->full : ap_mf_create(p->k, 2*p->nd, ntmpl);
@@ -376,6 +391,8 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   if(!p->taps_shared) free(p->tap_len);
   free(p->dtime); free(p->dhave);  free(p->dx); free(p->dout); free(p->dfd); free(p->dft);
   free(p->dir_sub);
+  free(p->slot_t); free(p->t_slot); free(p->slot_stamp); free(p->frow);
+  free(p->fgen); free(p->fspec);
   free(p);
 }
 
@@ -448,14 +465,115 @@ fail:
 /* Each template's real FIR taps: row t holds counts[t] valid taps (stride floats per row),
    centre tap counts[t]/2 at lag 0 -- the filter whose spectrum ap_hmf_set_template holds
    (time_domain._tap_spectra, rate ratio 1). */
+static void hmf_full_slots_clear(ap_hmf_plan *p){
+  if(!p || !p->fslots) return;
+  for(int s=0;s<p->fslots;s++) p->slot_t[s]=-1;
+  for(int t=0;t<p->nt;t++) p->t_slot[t]=-1;
+}
+
 int ap_hmf_set_taps(ap_hmf_plan *p,const float *taps,size_t stride,const int64_t *counts){
+  hmf_full_slots_clear(p);
   return set_taps_impl(p,taps,stride,counts,0);
 }
 
 /* Complex FIR taps: stride complex64 elements per row; conjugated at ingest so conj(taps[k])
    is stored as (tr[k], ti[k]). */
 int ap_hmf_set_taps_complex(ap_hmf_plan *p,const float *taps,size_t stride,const int64_t *counts){
+  hmf_full_slots_clear(p);
   return set_taps_impl(p,taps,stride,counts,1);
+}
+
+/* Hold nslots full-band template rows instead of one per template (see the struct). Needs the
+   taps (ap_hmf_set_taps*), a full (not half-spectrum) plan, and a plan that shares its full
+   plan with no other; call it before the templates are set. */
+int ap_hmf_set_full_slots(ap_hmf_plan *p,int nslots){
+  if(!p || nslots<1) return -1;
+  if(p->is_dif || p->shared_from || !p->taps || !p->tap_len) return -1;
+  if(nslots>p->nt) nslots=p->nt;
+  ap_mf_plan *f=ap_mf_create(p->n,p->nd,nslots);
+  int *st=malloc((size_t)nslots*sizeof(int)), *ts=malloc((size_t)p->nt*sizeof(int));
+  unsigned *ss=calloc((size_t)nslots,sizeof(unsigned));
+  float *g=ap_alloc64(2*p->n*sizeof(float)), *sp=ap_alloc64(2*p->n*sizeof(float));
+  if(!f || !st || !ts || !ss || !g || !sp || ap_mf_is_pairbatch(f)){
+    ap_mf_destroy(f); free(st); free(ts); free(ss); free(g); free(sp); return -1;
+  }
+  memset(g,0,2*p->n*sizeof(float));
+  ap_mf_destroy(p->full);
+  p->full=f; p->full_user=NULL;
+  memset(p->dready,0,(size_t)p->nd);          /* the new full plan holds no data rows yet */
+  free(p->slot_t); free(p->t_slot); free(p->slot_stamp); free(p->fgen); free(p->fspec);
+  p->slot_t=st; p->t_slot=ts; p->slot_stamp=ss; p->fgen=g; p->fspec=sp;
+  p->fslots=nslots; p->fnext=0; p->fstamp=0;
+  hmf_full_slots_clear(p);
+  return 0;
+}
+
+int ap_hmf_full_slots(const ap_hmf_plan *p){ return p ? p->fslots : 0; }
+
+/* Template t's full-band spectrum, made from its taps, into full-plan row s. */
+static int hmf_full_fill(ap_hmf_plan *p,int s,int t){
+  const size_t n=p->n;
+  const int L=p->tap_len[t];
+  const float *tr=p->taps[t];
+  if(!tr || L<1) return -1;
+  size_t cnt=(size_t)L; if(cnt>n) cnt=n;
+  const size_t half=cnt/2, pos=cnt-half;
+  float *g=p->fgen;
+  if(p->tap_cplx){
+    const float *ti=tr+tap_imag_offset(L);  /* stored conjugated: the tap is (tr, -ti) */
+    for(size_t i=0;i<pos;i++){ g[2*i]=tr[half+i]; g[2*i+1]=-ti[half+i]; }
+    for(size_t i=0;i<half;i++){ g[2*(n-half+i)]=tr[i]; g[2*(n-half+i)+1]=-ti[i]; }
+  } else {
+    for(size_t i=0;i<pos;i++) g[2*i]=tr[half+i];
+    for(size_t i=0;i<half;i++) g[2*(n-half+i)]=tr[i];
+  }
+  ap_fft(p->full_fft,g,p->fspec,AP_FORWARD);
+  memset(g,0,2*pos*sizeof(float));
+  if(half) memset(g+2*(n-half),0,2*half*sizeof(float));
+  if(p->slot_t[s]>=0) p->t_slot[p->slot_t[s]]=-1;
+  if(ap_mf_set_template(p->full,s,p->fspec)) return -1;
+  p->slot_t[s]=t; p->t_slot[t]=s;
+  return 0;
+}
+
+/* The refine of a list of survivors through the full plan's rows: each pair's template is
+   made into a row where it is not held, a chunk at a time, so that no row a chunk reads is
+   refilled before the chunk has run. Outputs are placed as ap_mf_run_pairs_pooled places
+   them, with the bins counted from the first pair's row phase. */
+static int hmf_refine_slots(ap_hmf_plan *p,int d0,const int *fire_d,const int *fire_t,int nfire,
+                            int t0,size_t binsize,float threshold,ap_peak *peaks,int *counts,
+                            size_t start,size_t end,int nt){
+  if(nfire<1) return 0;
+  if(p->frow_cap<nfire){
+    int *fr=realloc(p->frow,(size_t)nfire*sizeof(int));
+    if(!fr) return -1;
+    p->frow=fr; p->frow_cap=nfire;
+  }
+  const int dref=d0+fire_d[0];
+  if(++p->fstamp==0){ memset(p->slot_stamp,0,(size_t)p->fslots*sizeof(unsigned)); p->fstamp=1; }
+  int total=0, c0=0;
+  for(int j=0;j<nfire;j++){
+    const int t=t0+fire_t[j];
+    int s=p->t_slot[t];
+    if(s<0){
+      s=p->fnext;
+      if(p->slot_stamp[s]==p->fstamp){      /* the row is read by this chunk: run it first */
+        int r=ap_mf_run_pairs_rows(p->full,d0,dref,fire_d+c0,fire_t+c0,p->frow+c0,j-c0,
+                                   binsize,threshold,peaks,counts,start,end,nt);
+        if(r<0) return -1;
+        total+=r; c0=j;
+        if(++p->fstamp==0){ memset(p->slot_stamp,0,(size_t)p->fslots*sizeof(unsigned)); p->fstamp=1; }
+      }
+      p->fnext=(s+1)%p->fslots;
+      if(hmf_full_fill(p,s,t)) return -1;
+    }
+    p->slot_stamp[s]=p->fstamp;
+    p->frow[j]=s;
+  }
+  int r=ap_mf_run_pairs_rows(p->full,d0,dref,fire_d+c0,fire_t+c0,p->frow+c0,nfire-c0,
+                             binsize,threshold,peaks,counts,start,end,nt);
+  if(r<0) return -1;
+  return total+r;
 }
 
 /* A direct correlation to time (price_corr_ticks): ap_td_corr_ex_on on fft (NULL: the
@@ -951,6 +1069,10 @@ int ap_hmf_set_template(ap_hmf_plan *p,int t,const float *spec){
     if(p->tmpls_half && spec!=p->tmpls_half+(size_t)t*2*p->k)
       memcpy(p->tmpls_half+(size_t)t*2*p->k,spec,2*p->k*sizeof(float));
     if(!p->hermitian && ap_mf_set_template(p->full,t,spec)) return -1;
+  } else if(p->fslots){
+    /* rows are made from the taps when needed: drop any row holding an older t */
+    const int s=p->t_slot[t];
+    if(s>=0){ p->slot_t[s]=-1; p->t_slot[t]=-1; }
   } else {
     if(ap_mf_set_template(p->full,t,spec)) return -1;
   }
@@ -1939,9 +2061,12 @@ static int hmf_refine_fft(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
       }
     }
     ap_mf_set_bin_phase(p->full, p->bph);        /* the full plan's rows are ours */
-    int r = ap_mf_run_pairs_pooled(p->full, d0, fire_d, fire_t, nfire,
-                                  t0, binsize, threshold,
-                                  peaks, counts, start, end, nt);
+    int r = p->fslots
+      ? hmf_refine_slots(p, d0, fire_d, fire_t, nfire, t0, binsize, threshold,
+                         peaks, counts, start, end, nt)
+      : ap_mf_run_pairs_pooled(p->full, d0, fire_d, fire_t, nfire,
+                               t0, binsize, threshold,
+                               peaks, counts, start, end, nt);
     ap_mf_set_bin_phase(p->full, NULL);
     return r;
   }

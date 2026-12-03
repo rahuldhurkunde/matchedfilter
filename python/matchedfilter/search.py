@@ -545,7 +545,7 @@ class HierarchicalSearch:
     leaf_options : dict, optional
         Keyword arguments for each leaf's :class:`TimeDomainFilterBank` (engine,
         false_dismissal, binsize, coarse_band_hz, first_stage_snr, device, fft_lengths,
-        tap_sample_rate, data_sample_rate, series_group), not ``threshold``.
+        tap_sample_rate, data_sample_rate, series_group, full_slots), not ``threshold``.
     context : int, optional
         Samples beyond a leaf's windows over which hooks may read or refilter its parent's
         series (default 0).

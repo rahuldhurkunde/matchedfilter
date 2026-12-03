@@ -1052,6 +1052,9 @@ class TimeDomainFilterBank:
     max_block_length : int, optional
         The largest block size the bank may choose by cost (default 8192). The caller
         pads its series and guards its windows by the longest block.
+    full_slots : int, optional
+        Full-band template spectra each hierarchical CPU plan holds, made from the taps when
+        refined (:class:`HierarchicalFilter` ``full_slots``). Default None: all of them.
     series_group : int, optional
         Data blocks each hierarchical CPU plan filters together and holds buffers for
         (:class:`HierarchicalFilter` ``series_group``). Default None: the plan's own choice.
@@ -1079,7 +1082,11 @@ class TimeDomainFilterBank:
         binsize: Optional[int] = None,
         max_block_length: int = 8192,
         series_group: Optional[int] = None,
+        full_slots: Optional[int] = None,
     ):
+        self.full_slots = None if full_slots is None else int(full_slots)
+        if self.full_slots is not None and self.full_slots < 1:
+            raise ValueError("full_slots must be at least 1; got %r" % (full_slots,))
         self.series_group = None if series_group is None else int(series_group)
         if self.series_group is not None and self.series_group < 1:
             raise ValueError("series_group must be at least 1; got %r" % (series_group,))
@@ -1347,6 +1354,7 @@ class TimeDomainFilterBank:
                     # and groups of similar filter length then share one chain choice.
                     search_window=self._priced_window(c_bad, chosen_N),
                     series_group=self.series_group,
+                    full_slots=self.full_slots,
                 )
                 # the bank's joint trial governs the plan (_use_arm, _lock_arm)
                 plan._governed, plan._arm = True, getattr(self, '_bank_arm', _trial.DEFAULT)

@@ -182,3 +182,42 @@ def test_series_group_is_checked():
     for bad in (0, 70000):
         with pytest.raises(ValueError, match="series_group"):
             HierarchicalFilter(1024, ntemplates=4, series_group=bad)
+
+
+@pytest.mark.parametrize("slots", [1, 4, 32])
+def test_full_slots_find_the_same_peaks(slots):
+    """A gated leaf bank holding only `slots` full-band spectra, made from the taps when a
+    survivor is refined, finds exactly the peaks of one holding every spectrum."""
+    from test_complex_taps import _quadrature_bank
+    rng = np.random.default_rng(27)
+    counts = list(rng.integers(150, 401, 12))
+    taps, w, df = _quadrature_bank(rng, counts)
+    L = 1 << 17
+    x = np.fft.irfft(np.fft.rfft(rng.standard_normal(L)) *
+                     np.sqrt(np.interp(np.fft.rfftfreq(L, 1 / 2048.0), np.arange(w.size) * df, w)
+                             + 1e-12)).astype(np.float32)
+    zc = TimeDomainFilterBank(taps, tap_counts=counts, engine="corr").correlate_series(x)
+    scale = 1.0 / np.sqrt(np.mean(np.abs(zc[:, 4096:-4096]) ** 2, axis=1) / 2)
+    taps = taps * scale[:, None].astype(np.float32)
+    for j, i in enumerate(range(0, len(counts), 2)):
+        c = counts[i]
+        pos = 12000 + j * (L - 24000) // 6
+        x[pos:pos + c] += (9.0 / scale[i]) * np.real(taps[i, :c][::-1]) / np.linalg.norm(taps[i, :c]) * 3
+
+    def run(full_slots):
+        bank = TimeDomainFilterBank(taps, tap_counts=counts, engine="hier", threshold=5.5,
+                                    binsize=2048, full_slots=full_slots)
+        bank.set_reference(w, delta_f=df)
+        return bank, bank.filter_series(x)
+    run(None)
+    b0, want = run(None)
+    bs, got = run(slots)
+    assert want.snr.size > 0, "the injections must trigger"
+    assert [g.plan.config for g in bs._groups] == [g.plan.config for g in b0._groups]
+    _assert_same_peaks(got, want, rtol=1e-6)
+
+
+def test_full_slots_is_checked():
+    with pytest.raises(ValueError, match="full_slots"):
+        TimeDomainFilterBank(_complex_taps(np.random.default_rng(28), (51,)), (51,),
+                             engine="hier", full_slots=0)

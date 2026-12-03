@@ -977,6 +977,15 @@ static PyObject *HMF_set_real_series(HMFObject *self,PyObject *args){
   self->real=on; self->real_stride=stride;
   Py_RETURN_TRUE;
 }
+static PyObject *HMF_set_full_slots(HMFObject *self,PyObject *args){
+  int ns; if(!PyArg_ParseTuple(args,"i",&ns)) return NULL;
+  if(ap_hmf_set_full_slots(self->p,ns)){
+    PyErr_SetString(PyExc_ValueError,"full slots need the taps, a full-spectrum plan of its own, "
+                    "and must be set before the templates");
+    return NULL;
+  }
+  return PyLong_FromLong(ap_hmf_full_slots(self->p));
+}
 static PyObject *HMF_set_direct(HMFObject *self,PyObject *args){
   int on,hw=1; if(!PyArg_ParseTuple(args,"p|i",&on,&hw)) return NULL;
   return PyBool_FromLong(ap_hmf_set_direct(self->p,on,hw)==0);
@@ -1105,6 +1114,7 @@ GUARDED(HMFObject,HMF_series_group)
 GUARDED(HMFObject,HMF_set_taps)
 GUARDED(HMFObject,HMF_set_real_series)
 GUARDED(HMFObject,HMF_set_direct)
+GUARDED(HMFObject,HMF_set_full_slots)
 GUARDED(HMFObject,HMF_direct_stats)
 GUARDED(HMFObject,HMF_price_direct_pair)
 GUARDED(HMFObject,HMF_set_direct_prices)
@@ -1139,6 +1149,7 @@ static PyMethodDef HMF_methods[]={
   {"series_group",(PyCFunction)HMF_series_group_g,METH_NOARGS,"actual series block group"},
   {"set_taps",(PyCFunction)HMF_set_taps_g,METH_VARARGS,"set_taps(taps float32 (nt, stride), stride, counts int64 (nt,)): each template's real FIR taps"},
   {"set_real_series",(PyCFunction)HMF_set_real_series_g,METH_VARARGS,"set_real_series(on, stride=1) -> True if run_series now reads real float32 series (half-size block transforms); stride 2 reads one lane of a complex series"},
+  {"set_full_slots",(PyCFunction)HMF_set_full_slots_g,METH_VARARGS,"set_full_slots(n) -> rows: hold n full-band template rows, made from the taps when the refine needs them"},
   {"set_direct",(PyCFunction)HMF_set_direct_g,METH_VARARGS,"set_direct(on, halfwidth=1) -> True if survivors are now refined by direct correlation where cheaper"},
   {"direct_stats",(PyCFunction)HMF_direct_stats_g,METH_NOARGS,"direct refine counters and prices"},
   {"price_direct_pair",(PyCFunction)HMF_price_direct_pair_g,METH_NOARGS,"price_direct_pair() -> (ticks per lag x tap, ticks per transform pair) timed on this plan's kernels, or None"},

@@ -107,6 +107,13 @@ int ap_mf_run_pairs_pooled(ap_mf_plan *p, int d0,
                            int t0, size_t binsize, float threshold,
                            ap_peak *peaks, int *counts, size_t start, size_t end,
                            int nt);
+/* The same with each pair's template read from row trow[i], outputs at dsel[i]*nt + tsel[i]
+   and bins counted from data row dref's phase (not for pair-batched plans). */
+int ap_mf_run_pairs_rows(ap_mf_plan *p, int d0, int dref,
+                         const int *dsel, const int *tsel, const int *trow, int npairs,
+                         size_t binsize, float threshold,
+                         ap_peak *peaks, int *counts, size_t start, size_t end, int nt);
+int ap_mf_is_pairbatch(const ap_mf_plan *p);
 
 /* Q15 coarse screen.  ap_mf_q15_lanes: pairs per screen call for this plan's
    length on its own back end, 0 when there is no screen.  ap_mf_q15_screen:
@@ -323,6 +330,11 @@ int ap_hmf_set_sparse(ap_hmf_plan *p, int on);
    wherever that is priced cheaper than its whole-block transform (both timed on this core
    when turned on); the rest, and every ap_hmf_run call, refine by transform as before. */
 int ap_hmf_set_taps(ap_hmf_plan *p, const float *taps, size_t stride, const int64_t *counts);
+/* Hold nslots full-band template rows instead of one per template; a survivor's row is made
+   from its taps when the refine needs it. Needs the taps, a full-spectrum plan sharing its
+   full plan with no other; before the templates are set. 0 on success. */
+int ap_hmf_set_full_slots(ap_hmf_plan *p, int nslots);
+int ap_hmf_full_slots(const ap_hmf_plan *p);
 int ap_hmf_set_taps_complex(ap_hmf_plan *p, const float *taps, size_t stride,
                             const int64_t *counts);
 int ap_hmf_set_direct(ap_hmf_plan *p, int on, int halfwidth);

@@ -240,6 +240,11 @@ class HierarchicalFilter(MatchedFilter):
     search_window : tuple of int, optional
         ``(start, stop)`` lags the gates are calibrated for, where a call searches less
         than the whole block. Default None: the whole block.
+    full_slots : int, optional
+        Hold at most this many full-band template spectra in the CPU plan, made from the taps
+        (:meth:`set_taps`) when a survivor of the gates is refined, instead of one per
+        template. The peaks are the same; each refined template not held costs one
+        transform. Default None: every template's spectrum is held.
     series_group : int, optional
         Data blocks the CPU plan filters together, and holds buffers for (each about
         24 * n bytes per block in the compiled plan). Default None: the execution policy's
@@ -259,9 +264,12 @@ class HierarchicalFilter(MatchedFilter):
 
     def __init__(self, n, ndata=1, ntemplates=1, snr=5.5, fd=1e-2, chain=None,
                  device=None, *, valid=None, max_tiers=3, search_window=None,
-                 series_group=None):
+                 series_group=None, full_slots=None):
         self._init_common(n, ndata, ntemplates, device, valid)
         self._series_group = None if series_group is None else int(series_group)
+        self._full_slots = None if full_slots is None else int(full_slots)
+        if self._full_slots is not None and self._full_slots < 1:
+            raise ValueError("full_slots must be at least 1; got %r" % (full_slots,))
         if self._series_group is not None and not 1 <= self._series_group <= 65535:
             raise ValueError("series_group must be between 1 and 65535; got %r" % (series_group,))
         self.snr = float(snr)
@@ -417,6 +425,12 @@ class HierarchicalFilter(MatchedFilter):
         if taps is not None:
             arr = np.ascontiguousarray(taps[0])
             plan.set_taps(arr, arr.shape[1], taps[1], bool(taps[2]))
+            slots = self.__dict__.get("_full_slots")
+            if slots and hasattr(plan, "set_full_slots"):
+                try:
+                    plan.set_full_slots(int(slots))     # before the templates are loaded
+                except ValueError:
+                    pass                                  # a plan that cannot: holds them all
         return plan
 
     # ---- joint-trial arms (_trial) ----------------------------------------------

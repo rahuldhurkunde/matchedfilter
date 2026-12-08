@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <limits.h>
+#include <pthread.h>
 #include "ticks.h"
 #include "alloc.h"
 #include "env.h"
@@ -106,6 +107,9 @@ struct ap_hmf_plan {
   int *frow;                      /* [frow_cap] each refined pair's row */
   int frow_cap;
   float *fgen, *fspec;            /* [2n] zero-padded taps; their transform */
+  struct hmf_full_pool *fpool;    /* the shared full plan these come from, or NULL (own) */
+  int spec_pooled;                /* spec and fwd come from the process's pool while a slab
+                                     is processed (hmf_spec_acquire), NULL between */
   /* Q15 screen as the first tier's gate (ap_hmf_set_q15) */
   int q15;
   unsigned char *qpass;           /* [nd*nt] */
@@ -237,9 +241,140 @@ static inline int hmf_ensure_df(ap_hmf_plan *p,size_t need){
   return 0;
 }
 
+/* Shared full plans (ap_set_plan_sharing with full slots). A plan with full slots uses its
+   full plan only inside its own refine: the slot rows are made from the taps there, and the
+   data rows are loaded there from the block spectra. Plans of one (n, data rows, slots) can
+   therefore use one full plan, with its staging, per process when one thread at a time runs
+   them: the plan that refines claims it (hmf_claim_full), and a plan that finds another was
+   there forgets which of its templates and blocks the rows held. */
+typedef struct hmf_full_pool {
+  size_t n; int nd, ns;
+  ap_mf_plan *mf;
+  float *fgen, *fspec;
+  const ap_hmf_plan *user;
+  int refs;
+} hmf_full_pool;
+static hmf_full_pool **fpool_tab = NULL;
+static int n_fpool = 0, cap_fpool = 0;
+static pthread_mutex_t fpool_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int ap_hmf_shared_full_count(void){ return n_fpool; }
+
+static void fpool_free(hmf_full_pool *f){
+  if(!f) return;
+  ap_mf_destroy(f->mf); free(f->fgen); free(f->fspec); free(f);
+}
+
+static hmf_full_pool *fpool_get(size_t n,int nd,int ns){
+  pthread_mutex_lock(&fpool_mu);
+  for(int i=0;i<n_fpool;i++){
+    hmf_full_pool *f=fpool_tab[i];
+    if(f->n==n && f->nd==nd && f->ns==ns){ f->refs++; pthread_mutex_unlock(&fpool_mu); return f; }
+  }
+  pthread_mutex_unlock(&fpool_mu);
+  hmf_full_pool *f=calloc(1,sizeof(*f));
+  if(!f) return NULL;
+  f->n=n; f->nd=nd; f->ns=ns; f->refs=1;
+  ap_plan_share_begin();
+  f->mf=ap_mf_create(n,nd,ns);
+  ap_plan_share_end();
+  f->fgen=ap_alloc64(2*n*sizeof(float)); f->fspec=ap_alloc64(2*n*sizeof(float));
+  if(!f->mf || !f->fgen || !f->fspec || ap_mf_is_pairbatch(f->mf)){ fpool_free(f); return NULL; }
+  memset(f->fgen,0,2*n*sizeof(float));
+  pthread_mutex_lock(&fpool_mu);
+  if(n_fpool==cap_fpool){
+    int nc=cap_fpool ? 2*cap_fpool : 8;
+    hmf_full_pool **t=realloc(fpool_tab,(size_t)nc*sizeof(*t));
+    if(!t){ pthread_mutex_unlock(&fpool_mu); fpool_free(f); return NULL; }
+    fpool_tab=t; cap_fpool=nc;
+  }
+  fpool_tab[n_fpool++]=f;
+  pthread_mutex_unlock(&fpool_mu);
+  return f;
+}
+
+static void fpool_release(hmf_full_pool *f,const ap_hmf_plan *p){
+  if(!f) return;
+  pthread_mutex_lock(&fpool_mu);
+  if(f->user==p) f->user=NULL;
+  if(--f->refs>0){ pthread_mutex_unlock(&fpool_mu); return; }
+  for(int i=0;i<n_fpool;i++) if(fpool_tab[i]==f){ fpool_tab[i]=fpool_tab[--n_fpool]; break; }
+  pthread_mutex_unlock(&fpool_mu);
+  fpool_free(f);
+}
+
+/* Pooled block spectra (ap_set_plan_sharing). A plan's spec (a slab's block spectra) and fwd
+   (transform staging) are written by the slab's forward transform and read until the slab has
+   been searched, by the plan and by cluster peers it lends them to; nothing reads them in a
+   later slab, which transforms its blocks again. With sharing on a plan takes them from a pool
+   when a slab's transform starts and returns them when the slab is done, so a process holds as
+   many as are in use at once (two, for a quadrature pair) rather than one per plan. */
+typedef struct { size_t floats; float *buf; } hmf_spec_buf;
+static hmf_spec_buf *spool = NULL;
+static int n_spool = 0, cap_spool = 0;
+
+static size_t hmf_spec_floats(const ap_hmf_plan *p){
+  return (size_t)p->dgroup*(2*p->n+16) + 2*p->n;
+}
+
+static int hmf_spec_acquire(ap_hmf_plan *p){
+  if(p->spec) return 0;
+  const size_t need=hmf_spec_floats(p);
+  float *b=NULL;
+  pthread_mutex_lock(&fpool_mu);
+  for(int i=n_spool-1;i>=0;i--) if(spool[i].floats==need){
+    b=spool[i].buf; spool[i]=spool[--n_spool]; break;
+  }
+  pthread_mutex_unlock(&fpool_mu);
+  if(!b) b=ap_alloc64(need*sizeof(float));
+  if(!b) return -1;
+  p->spec=b; p->fwd=b+(size_t)p->dgroup*(2*p->n+16);
+  return 0;
+}
+
+/* Return the slab's spectra: rows that read them forget them. */
+static void hmf_spec_release(ap_hmf_plan *p){
+  if(!p || !p->spec_pooled || !p->spec) return;
+  const size_t sstride=2*p->n+16;
+  for(int d=0;d<p->nd;d++){
+    const float *sp=p->dspec[d];
+    if(sp>=p->spec && sp<p->spec+(size_t)p->dgroup*sstride){ p->dspec[d]=NULL; p->dready[d]=0; }
+  }
+  float *b=p->spec;
+  p->spec=NULL; p->fwd=NULL;
+  pthread_mutex_lock(&fpool_mu);
+  if(n_spool==cap_spool){
+    int nc=cap_spool ? 2*cap_spool : 8;
+    hmf_spec_buf *t=realloc(spool,(size_t)nc*sizeof(*t));
+    if(!t){ pthread_mutex_unlock(&fpool_mu); free(b); return; }
+    spool=t; cap_spool=nc;
+  }
+  spool[n_spool++]=(hmf_spec_buf){hmf_spec_floats(p),b};
+  pthread_mutex_unlock(&fpool_mu);
+}
+
+/* Free the pooled spectra no plan is using (they are kept for the next slab otherwise). */
+void ap_hmf_trim_pools(void){
+  pthread_mutex_lock(&fpool_mu);
+  for(int i=0;i<n_spool;i++) free(spool[i].buf);
+  n_spool=0;
+  pthread_mutex_unlock(&fpool_mu);
+}
+
+static void hmf_full_slots_clear(ap_hmf_plan *p);
+
 /* The full plan's data rows are whichever plan's last wrote them: a plan that finds another's
    there forgets that its own are loaded. */
 static inline void hmf_claim_full(ap_hmf_plan *p){
+  if(p->fpool){
+    if(p->fpool->user!=p){
+      memset(p->dready,0,(size_t)p->nd);
+      hmf_full_slots_clear(p);
+      p->fnext=0;
+      p->fpool->user=p;
+    }
+    return;
+  }
   ap_hmf_plan *o=p->shared_from ? p->shared_from : p;
   if(o->full_user!=p){
     memset(p->dready,0,(size_t)p->nd);
@@ -345,15 +480,18 @@ static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_
   p->full_fft=ap_create(n);
   if(p->full_fft && n>=64 && n<=hmf_fwd_pb_limit(p))
     p->fwd_cplx_batch=ap_create_pairbatch_like(p->full_fft,n);
-  p->fwd=ap_alloc64(2*n*sizeof(float));
-  p->spec=ap_alloc64((size_t)grp*(2*n+16)*sizeof(float));
+  p->spec_pooled=ap_plan_sharing();
+  if(!p->spec_pooled){
+    p->fwd=ap_alloc64(2*n*sizeof(float));
+    p->spec=ap_alloc64((size_t)grp*(2*n+16)*sizeof(float));
+  }
   p->dspec=calloc((size_t)p->nd,sizeof(*p->dspec));
   p->dtime=calloc((size_t)p->nd,sizeof(*p->dtime));
   p->dhave=calloc((size_t)p->nd,sizeof(*p->dhave));
   p->dready=calloc((size_t)p->nd,1);
   p->dmirrored=calloc((size_t)p->nd,1);
   p->tready=calloc((size_t)ntmpl,1);
-  if(!p->full||!p->full_fft||!p->fwd||!p->spec||!p->dspec||!p->dready||!p->dmirrored||!p->tready
+  if(!p->full||!p->full_fft||(!p->spec_pooled && (!p->fwd||!p->spec))||!p->dspec||!p->dready||!p->dmirrored||!p->tready
      ||!p->dtime||!p->dhave){
     ap_hmf_destroy(p); return NULL;
   }
@@ -371,7 +509,8 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   if(!p) return;
   hmf_free_tier0_clusters(p);
   hmf_free_tier1_clusters(p);
-  if(!p->shared_from) ap_mf_destroy(p->full);
+  if(p->fpool){ fpool_release(p->fpool,p); p->full=NULL; p->fgen=p->fspec=NULL; }
+  else if(!p->shared_from) ap_mf_destroy(p->full);
   for(int i=0;i<p->ntiers;i++){
     hmf_tier *tr=&p->tier[i];
     if(tr->mf) ap_mf_destroy(tr->mf);
@@ -385,7 +524,9 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   if(p->fwd_cplx_batch) ap_destroy(p->fwd_cplx_batch);
   if(p->fwd_real_batch) ap_destroy(p->fwd_real_batch);
   free(p->rtw);
-  free(p->fwd); free(p->spec); free(p->dspec); free(p->dcopy);
+  if(p->spec_pooled) hmf_spec_release(p);
+  else { free(p->fwd); free(p->spec); }
+  free(p->dspec); free(p->dcopy);
   free(p->dready); free(p->dmirrored); free(p->tready);
   if(p->twiddles) free(p->twiddles);
   if(p->tw_scratch) free(p->tw_scratch);
@@ -495,21 +636,34 @@ int ap_hmf_set_taps_complex(ap_hmf_plan *p,const float *taps,size_t stride,const
 int ap_hmf_set_full_slots(ap_hmf_plan *p,int nslots){
   if(!p || nslots<1) return -1;
   if(p->is_dif || p->shared_from || !p->taps || !p->tap_len) return -1;
-  if(nslots>p->nt) nslots=p->nt;
-  ap_plan_share_begin();
-  ap_mf_plan *f=ap_mf_create(p->n,p->nd,nslots);
-  ap_plan_share_end();
+  /* With plan sharing on, the rows are a full plan of the process's for this shape (see
+     hmf_full_pool), sized to the slots asked for rather than cut to this plan's templates,
+     so that plans of different template counts share one. */
+  const int pooled=ap_plan_sharing();
+  if(!pooled && nslots>p->nt) nslots=p->nt;
+  hmf_full_pool *fp=pooled ? fpool_get(p->n,p->nd,nslots) : NULL;
+  ap_mf_plan *f=NULL;
+  float *g=NULL, *sp=NULL;
+  if(fp){ f=fp->mf; g=fp->fgen; sp=fp->fspec; }
+  else {
+    ap_plan_share_begin();
+    f=ap_mf_create(p->n,p->nd,nslots);
+    ap_plan_share_end();
+    g=ap_alloc64(2*p->n*sizeof(float)); sp=ap_alloc64(2*p->n*sizeof(float));
+  }
   int *st=malloc((size_t)nslots*sizeof(int)), *ts=malloc((size_t)p->nt*sizeof(int));
   unsigned *ss=calloc((size_t)nslots,sizeof(unsigned));
-  float *g=ap_alloc64(2*p->n*sizeof(float)), *sp=ap_alloc64(2*p->n*sizeof(float));
   if(!f || !st || !ts || !ss || !g || !sp || ap_mf_is_pairbatch(f)){
-    ap_mf_destroy(f); free(st); free(ts); free(ss); free(g); free(sp); return -1;
+    if(fp) fpool_release(fp,p);
+    else { ap_mf_destroy(f); free(g); free(sp); }
+    free(st); free(ts); free(ss); return -1;
   }
-  memset(g,0,2*p->n*sizeof(float));
-  ap_mf_destroy(p->full);
-  p->full=f; p->full_user=NULL;
+  if(!fp) memset(g,0,2*p->n*sizeof(float));
+  if(p->fpool){ fpool_release(p->fpool,p); p->fgen=p->fspec=NULL; }
+  else { ap_mf_destroy(p->full); free(p->fgen); free(p->fspec); }
+  p->full=f; p->full_user=NULL; p->fpool=fp;
   memset(p->dready,0,(size_t)p->nd);          /* the new full plan holds no data rows yet */
-  free(p->slot_t); free(p->t_slot); free(p->slot_stamp); free(p->fgen); free(p->fspec);
+  free(p->slot_t); free(p->t_slot); free(p->slot_stamp);
   p->slot_t=st; p->t_slot=ts; p->slot_stamp=ss; p->fgen=g; p->fspec=sp;
   p->fslots=nslots; p->fnext=0; p->fstamp=0;
   hmf_full_slots_clear(p);
@@ -1418,6 +1572,7 @@ static void hmf_forward_real(ap_hmf_plan *p,const float *x,size_t s0,size_t have
 /* Transform blocks start[b0 .. b0+g) of series into p->spec slots 0 .. g-1 and ingest tier 0. */
 static int hmf_forward_slab(ap_hmf_plan *p,const float *series,size_t nseries,
                             const size_t *start,int b0,int g){
+  if(hmf_spec_acquire(p)) return -1;
   const size_t n=p->n;
   const size_t sstride=2*n+16;
   const size_t pblim=hmf_fwd_pb_limit(p);
@@ -1541,7 +1696,7 @@ int ap_hmf_run_series(ap_hmf_plan *p,
     int g=1;
     while(g<p->dgroup && b0+g<nblocks
           && win_start[b0+g]==win_start[b0] && win_end[b0+g]==win_end[b0]) g++;
-    if(hmf_forward_slab(p,series,nseries,start,b0,g)<0) return -1;
+    if(hmf_forward_slab(p,series,nseries,start,b0,g)<0){ hmf_spec_release(p); return -1; }
     /* peaks is addressed at a single stride, so every window must produce the
        same bin count. A shorter one at a segment's edge does not: it writes
        where the next block's row begins and runs off the end of the caller's
@@ -1553,6 +1708,7 @@ int ap_hmf_run_series(ap_hmf_plan *p,
       if(hmf_nbins_phased(p,binsize,win_start[b0+j],win_end[b0+j],
                           bin_phase?bin_phase[b0+j]:0u)!=nb0){
         for(int u=0;u<g;u++) p->dtime[u]=NULL;
+        hmf_spec_release(p);
         return -1;
       }
     p->bph = bin_phase ? bin_phase+b0 : NULL;    /* rows 0..g-1 are blocks b0..b0+g-1 */
@@ -1561,6 +1717,7 @@ int ap_hmf_run_series(ap_hmf_plan *p,
                      win_start[b0],win_end[b0]);
     p->bph = NULL;
     for(int j=0;j<g;j++) p->dtime[j]=NULL;   /* the caller's series is not held past the call */
+    hmf_spec_release(p);
     if(r<0) return -1;
     total+=r;
     b0+=g;
@@ -1582,6 +1739,7 @@ static int hmf_slab_len(const ap_hmf_sparse_job *jb,int b0,size_t nb0){
 
 static int hmf_forward_real_minibatch(ap_hmf_plan *p,const float *series,size_t nseries,
                                       const size_t *start,int b0,int j,int cnt){
+  if(hmf_spec_acquire(p)) return -1;
   const size_t n=p->n;
   const size_t sstride=2u*n+16u;
   const size_t st=p->real_stride ? p->real_stride : 1u;
@@ -1618,6 +1776,7 @@ static int hmf_forward_slab_quad_pair(ap_hmf_plan *pa,const float *sa,
                                       ap_hmf_plan *pb,const float *sb,
                                       const size_t *start_b,int b0b,int gb,
                                       size_t nseries){
+  if(hmf_spec_acquire(pa) || hmf_spec_acquire(pb)) return -1;
   const size_t na=pa->n, nb=pb->n;
   const size_t pblim_a=hmf_fwd_pb_limit(pa);
   const size_t pblim_b=hmf_fwd_pb_limit(pb);
@@ -1806,6 +1965,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
         p->c_series += ap_ticks()-t_fwd;
         const int rc=hmf_run_sparse_slab(jb,&caps[c0],cur,g,nb0[c0],slab_pk,slab_cnt);
         for(int j=0;j<g;j++) p->dtime[j]=NULL;
+        hmf_spec_release(p);
         if(rc<0) goto fail;
         cur+=g;
       }
@@ -1921,6 +2081,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
             b0[k]+=cur_g;
           }
           for(int j=0;j<cur_g;j++) cp->dtime[j]=NULL;
+          hmf_spec_release(cp);
           b0[cur_idx]+=cur_g;
         }
       }
@@ -1935,6 +2096,7 @@ fail:
     if(jobs[i].p){
       jobs[i].p->bph=NULL; jobs[i].p->sparse=0;
       for(int j=0;j<jobs[i].p->dgroup;j++) jobs[i].p->dtime[j]=NULL;
+      hmf_spec_release(jobs[i].p);
     }
     free(jobs[i].out_flat); free(jobs[i].out_idx); free(jobs[i].out_val);
     jobs[i].out_flat=NULL; jobs[i].out_idx=NULL; jobs[i].out_val=NULL;

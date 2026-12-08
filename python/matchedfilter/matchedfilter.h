@@ -335,6 +335,10 @@ int ap_hmf_set_taps(ap_hmf_plan *p, const float *taps, size_t stride, const int6
    full plan with no other; before the templates are set. 0 on success. */
 int ap_hmf_set_full_slots(ap_hmf_plan *p, int nslots);
 int ap_hmf_full_slots(const ap_hmf_plan *p);
+/* Full plans held for plans with full slots while plan sharing is on (one per shape). */
+int ap_hmf_shared_full_count(void);
+/* Free pooled block spectra no plan is using. */
+void ap_hmf_trim_pools(void);
 int ap_hmf_set_taps_complex(ap_hmf_plan *p, const float *taps, size_t stride,
                             const int64_t *counts);
 int ap_hmf_set_direct(ap_hmf_plan *p, int on, int halfwidth);

@@ -154,6 +154,11 @@ def set_plan_sharing(on=True):
     length instead of several each: about 0.2 MB less per leaf bank at n = 1024. Use it
     only where one thread at a time runs the library's filters. Correlation banks and
     plans built otherwise are not affected. Off by default.
+
+    Leaf banks with ``full_slots`` built while it is on also share their full-band refine
+    rows: one set per (block length, data rows, slots) in the process instead of one per
+    leaf bank, about 0.15 MB less per leaf bank at n = 1024 with 8 slots. A bank refining
+    after another reloads the rows it needs, so results are unchanged.
     """
     _core.set_plan_sharing(bool(on))
 
@@ -161,6 +166,16 @@ def set_plan_sharing(on=True):
 def plan_sharing():
     """(on, number of shared transform plans held)."""
     return _core.plan_sharing()
+
+
+def shared_full_plans():
+    """Number of full-band refine plans shared by leaf banks with ``full_slots``."""
+    return _core.shared_full_count()
+
+
+import os as _os  # noqa: E402
+if _os.environ.get("MF_PLAN_SHARING", "") not in ("", "0"):
+    set_plan_sharing(True)
 
 
 def devices():

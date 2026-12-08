@@ -259,3 +259,52 @@ def test_shared_transform_plans_find_the_same_peaks():
             _assert_same_peaks(got, w_, rtol=1e-6)
     finally:
         mf.set_plan_sharing(False)
+
+
+def test_shared_full_rows_find_the_same_peaks():
+    """Gated leaf banks with full slots built while plans are shared use one set of full-band
+    rows between them, and still find exactly the peaks of banks with rows of their own,
+    also when they take turns (each refine reloads what another bank left there)."""
+    import matchedfilter as mf
+    from test_complex_taps import _quadrature_bank
+    rng = np.random.default_rng(31)
+    counts = list(rng.integers(150, 401, 10))
+    taps, w, df = _quadrature_bank(rng, counts)
+    L = 1 << 17
+    x = np.fft.irfft(np.fft.rfft(rng.standard_normal(L)) *
+                     np.sqrt(np.interp(np.fft.rfftfreq(L, 1 / 2048.0), np.arange(w.size) * df, w)
+                             + 1e-12)).astype(np.float32)
+    zc = TimeDomainFilterBank(taps, tap_counts=counts, engine="corr").correlate_series(x)
+    scale = 1.0 / np.sqrt(np.mean(np.abs(zc[:, 4096:-4096]) ** 2, axis=1) / 2)
+    taps = taps * scale[:, None].astype(np.float32)
+    for j, i in enumerate(range(0, len(counts), 2)):
+        c = counts[i]
+        pos = 12000 + j * (L - 24000) // 6
+        x[pos:pos + c] += (9.0 / scale[i]) * np.real(taps[i, :c][::-1]) / np.linalg.norm(taps[i, :c]) * 3
+    y = x[::-1].copy()
+
+    def build(sub):
+        bank = TimeDomainFilterBank(taps[sub], tap_counts=[counts[i] for i in sub], engine="hier",
+                                    threshold=5.5, binsize=2048, full_slots=4)
+        bank.set_reference(w, delta_f=df)
+        return bank
+    parts = (list(range(0, 10, 2)), list(range(1, 10, 2)), list(range(0, 10, 3)))
+    build(parts[0]).filter_series(x)
+    want = [(b.filter_series(x), b.filter_series(y)) for b in (build(p) for p in parts)]
+    mf.set_plan_sharing(True)
+    try:
+        banks = [build(p) for p in parts]          # all alive, sharing one set of rows
+        assert mf.shared_full_plans() >= 1
+        got_x = [b.filter_series(x) for b in banks]
+        got_y = [b.filter_series(y) for b in banks[::-1]][::-1]   # the other order
+        again = banks[0].filter_series(x)
+        for (wx, wy), gx, gy in zip(want, got_x, got_y):
+            assert wx.snr.size > 0, "the injections must trigger"
+            _assert_same_peaks(gx, wx, rtol=1e-6)
+            _assert_same_peaks(gy, wy, rtol=1e-6)
+        _assert_same_peaks(again, want[0][0], rtol=1e-6)
+        del banks, got_x, got_y, again
+        import gc; gc.collect()
+        assert mf.shared_full_plans() == 0
+    finally:
+        mf.set_plan_sharing(False)
